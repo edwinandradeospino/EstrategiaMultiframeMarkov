@@ -1,0 +1,1299 @@
+// ═══════════════════════════════════════════════════════════════════
+// MULTIBRICKS STRATEGY CON MARKOV Y 3 INDICADORES
+// Versión: 5.8 - LÓGICA DEFINITIVA CORREGIDA
+// Principal ACTIVO + Reversiones en Secundario y Confirmación
+// ═══════════════════════════════════════════════════════════════════
+
+#region Using declarations
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
+using System.Linq;
+using System.Text;
+using System.IO;
+using System.Xml.Serialization;
+using System.Windows.Media;
+using NinjaTrader.Cbi;
+using NinjaTrader.Gui;
+using NinjaTrader.Gui.Chart;
+using NinjaTrader.Data;
+using NinjaTrader.NinjaScript;
+using NinjaTrader.Core.FloatingPoint;
+using NinjaTrader.NinjaScript.DrawingTools;
+#endregion
+
+namespace NinjaTrader.NinjaScript.Strategies
+{
+    public class MultiBricksStrategyMarkov : Strategy
+    {
+        #region Enumeraciones
+        
+        public enum DireccionEscape
+        {
+            Alcista,
+            Bajista
+        }
+        
+        public enum EstadoSenal
+        {
+            NINGUNA,
+            ALCISTA,
+            BAJISTA
+        }
+        
+        public enum FuerzaTendenciaPrincipal
+        {
+            ALCISTA_FUERTE,
+            ALCISTA_MEDIUM,
+            ALCISTA_DEBIL,
+            ALCISTA_VOLATIL,
+            BAJISTA_FUERTE,
+            BAJISTA_MEDIUM,
+            BAJISTA_DEBIL,
+            BAJISTA_VOLATIL,
+            LATERAL_VOLATIL,
+            INICIO
+        }
+        
+        public enum TipoReversionSecundaria
+        {
+            REVERSION_ALCISTA_CONFIRMADA,
+            REVERSION_BAJISTA_CONFIRMADA,
+            SIN_REVERSION
+        }
+        
+        #endregion
+        
+        #region Clases de Datos Base
+        
+        public class RectanguloData
+        {
+            public DateTime TiempoInicio { get; set; }
+            public DateTime TiempoFin { get; set; }
+            public double PrecioSuperior { get; set; }
+            public double PrecioInferior { get; set; }
+            public double PrecioBase { get; set; }
+            public DireccionEscape Direccion { get; set; }
+            public string Tag { get; set; }
+        }
+        
+        public class EstadoRectangulo
+        {
+            public bool RectanguloActivo { get; set; }
+            public double PrecioBase { get; set; }
+            public double BorderSuperior { get; set; }
+            public double BorderInferior { get; set; }
+            public double ZonaEscapeSuperior { get; set; }
+            public double ZonaEscapeInferior { get; set; }
+            public DateTime InicioRectangulo { get; set; }
+            public int NumeroRectangulo { get; set; }
+        }
+        
+        #endregion
+        
+        #region BrickManager
+        
+        public class BrickManager
+        {
+            public int NTicks { get; set; }
+            public int Escape { get; set; }
+            public double TickSize { get; set; }
+            public Brush ColorAlcista { get; set; }
+            public Brush ColorBajista { get; set; }
+            public int Opacidad { get; set; }
+            public bool MostrarRectanguloActivo { get; set; }
+            public string Prefijo { get; set; }
+            public Strategy EstrategiaReferencia { get; set; }
+            
+            private double precioBaseActual;
+            private double bordeSuperiorActual;
+            private double bordeInferiorActual;
+            private double zonaEscapeSuperior;
+            private double zonaEscapeInferior;
+            private DateTime inicioRectanguloActual;
+            private bool rectanguloActivo = false;
+            private bool inicializado = false;
+            
+            private List<RectanguloData> rectangulos;
+            private int contadorRectangulos = 0;
+            private double alturaRectangulo;
+            private double distanciaEscape;
+            
+            public BrickManager(int nTicks, int escape, double tickSize, string prefijo,
+                Strategy estrategia, Brush colorAlcista, Brush colorBajista, int opacidad, bool mostrarActivo)
+            {
+                NTicks = nTicks;
+                Escape = escape;
+                TickSize = tickSize;
+                Prefijo = prefijo;
+                EstrategiaReferencia = estrategia;
+                ColorAlcista = colorAlcista;
+                ColorBajista = colorBajista;
+                Opacidad = opacidad;
+                MostrarRectanguloActivo = mostrarActivo;
+                
+                alturaRectangulo = nTicks * tickSize;
+                distanciaEscape = escape * tickSize;
+                rectangulos = new List<RectanguloData>();
+            }
+            
+            public bool Inicializar(double precioInicial, DateTime tiempo)
+            {
+                if (precioInicial <= 0 || double.IsNaN(precioInicial))
+                    return false;
+                
+                precioBaseActual = precioInicial;
+                CalcularBordesYZonasEscape();
+                inicioRectanguloActual = tiempo;
+                rectanguloActivo = true;
+                inicializado = true;
+                
+                return true;
+            }
+            
+            public void ActualizarEnBarra(double high, double low, double close, DateTime tiempo)
+            {
+                if (!inicializado || !rectanguloActivo)
+                    return;
+                
+                if (high > zonaEscapeSuperior)
+                {
+                    CerrarRectanguloActual(tiempo);
+                    CrearNuevoRectangulo(DireccionEscape.Alcista, tiempo);
+                    return;
+                }
+                
+                if (low < zonaEscapeInferior)
+                {
+                    CerrarRectanguloActual(tiempo);
+                    CrearNuevoRectangulo(DireccionEscape.Bajista, tiempo);
+                    return;
+                }
+                
+                if (MostrarRectanguloActivo)
+                {
+                    ActualizarRectanguloActivo(tiempo);
+                }
+            }
+            
+            public EstadoRectangulo ObtenerEstadoActual()
+            {
+                return new EstadoRectangulo
+                {
+                    RectanguloActivo = rectanguloActivo,
+                    PrecioBase = precioBaseActual,
+                    BorderSuperior = bordeSuperiorActual,
+                    BorderInferior = bordeInferiorActual,
+                    ZonaEscapeSuperior = zonaEscapeSuperior,
+                    ZonaEscapeInferior = zonaEscapeInferior,
+                    InicioRectangulo = inicioRectanguloActual,
+                    NumeroRectangulo = contadorRectangulos
+                };
+            }
+            
+            public List<RectanguloData> ObtenerRectangulosHistoricos()
+            {
+                return new List<RectanguloData>(rectangulos);
+            }
+            
+            public bool EstaInicializado() => inicializado;
+            public bool EstaActivo() => rectanguloActivo;
+            
+            public void LimpiarTodo()
+            {
+                foreach (var rect in rectangulos)
+                    EstrategiaReferencia.RemoveDrawObject(rect.Tag);
+                rectangulos.Clear();
+                EstrategiaReferencia.RemoveDrawObject($"{Prefijo}Brick_Activo");
+            }
+            
+            private void CalcularBordesYZonasEscape()
+            {
+                bordeSuperiorActual = precioBaseActual + (alturaRectangulo / 2.0);
+                bordeInferiorActual = precioBaseActual - (alturaRectangulo / 2.0);
+                zonaEscapeSuperior = bordeSuperiorActual + distanciaEscape;
+                zonaEscapeInferior = bordeInferiorActual - distanciaEscape;
+            }
+            
+            private void CerrarRectanguloActual(DateTime tiempoFin)
+            {
+                if (!rectanguloActivo)
+                    return;
+                
+                var rectangulo = new RectanguloData
+                {
+                    TiempoInicio = inicioRectanguloActual,
+                    TiempoFin = tiempoFin,
+                    PrecioSuperior = bordeSuperiorActual,
+                    PrecioInferior = bordeInferiorActual,
+                    PrecioBase = precioBaseActual,
+                    Direccion = DeterminarDireccion(),
+                    Tag = $"{Prefijo}Brick_{contadorRectangulos}"
+                };
+                
+                DibujarRectangulo(rectangulo);
+                rectangulos.Add(rectangulo);
+                contadorRectangulos++;
+                
+                if (rectangulos.Count > 500)
+                {
+                    EstrategiaReferencia.RemoveDrawObject(rectangulos[0].Tag);
+                    rectangulos.RemoveAt(0);
+                }
+            }
+            
+            private void CrearNuevoRectangulo(DireccionEscape direccion, DateTime tiempo)
+            {
+                double nuevoPrecioBase = (direccion == DireccionEscape.Alcista) ?
+                    precioBaseActual + alturaRectangulo :
+                    precioBaseActual - alturaRectangulo;
+                
+                precioBaseActual = nuevoPrecioBase;
+                CalcularBordesYZonasEscape();
+                inicioRectanguloActual = tiempo;
+                rectanguloActivo = true;
+            }
+            
+            private void DibujarRectangulo(RectanguloData rectangulo)
+            {
+                Brush colorBorde = (rectangulo.Direccion == DireccionEscape.Alcista) ? ColorAlcista : ColorBajista;
+                Brush colorRelleno = colorBorde.Clone();
+                colorRelleno.Opacity = Opacidad / 100.0;
+                colorRelleno.Freeze();
+                
+                Draw.Rectangle(EstrategiaReferencia, rectangulo.Tag, false,
+                    rectangulo.TiempoInicio, rectangulo.PrecioInferior,
+                    rectangulo.TiempoFin, rectangulo.PrecioSuperior,
+                    colorBorde, colorRelleno, 1);
+            }
+            
+            private void ActualizarRectanguloActivo(DateTime tiempoActual)
+            {
+                try
+                {
+                    string tagActivo = $"{Prefijo}Brick_Activo";
+                    EstrategiaReferencia.RemoveDrawObject(tagActivo);
+                    
+                    Brush colorActivo = Brushes.Yellow.Clone();
+                    colorActivo.Opacity = 0.1;
+                    colorActivo.Freeze();
+                    
+                    Draw.Rectangle(
+                        EstrategiaReferencia,
+                        tagActivo,
+                        false,
+                        inicioRectanguloActual,
+                        bordeInferiorActual,
+                        tiempoActual,
+                        bordeSuperiorActual,
+                        Brushes.Yellow,
+                        colorActivo,
+                        1
+                    );
+                }
+                catch (Exception ex)
+                {
+                    EstrategiaReferencia.Print($"❌ Error actualizar activo {Prefijo}: {ex.Message}");
+                }
+            }
+            
+            private DireccionEscape DeterminarDireccion()
+            {
+                if (rectangulos.Count > 0)
+                    return (precioBaseActual > rectangulos[rectangulos.Count - 1].PrecioBase) ?
+                           DireccionEscape.Alcista : DireccionEscape.Bajista;
+                return DireccionEscape.Alcista;
+            }
+        }
+        
+        #endregion
+        
+        #region Detectores de Estado
+        
+        public class DetectorFuerzaTendencia
+        {
+            private BrickManager gestor;
+            
+            public DetectorFuerzaTendencia(BrickManager gestorRef)
+            {
+                gestor = gestorRef;
+            }
+            
+            public FuerzaTendenciaPrincipal DeterminarFuerza()
+            {
+                var rectangulos = gestor.ObtenerRectangulosHistoricos();
+                
+                if (rectangulos.Count < 3)
+                    return FuerzaTendenciaPrincipal.INICIO;
+                
+                int idx = rectangulos.Count - 1;
+                var B0 = rectangulos[idx];
+                var B1 = rectangulos[idx - 1];
+                var B2 = rectangulos[idx - 2];
+                
+                bool B0_Alcista = B0.Direccion == DireccionEscape.Alcista;
+                bool B1_Alcista = B1.Direccion == DireccionEscape.Alcista;
+                bool B2_Alcista = B2.Direccion == DireccionEscape.Alcista;
+                
+                if (B2_Alcista && B1_Alcista && B0_Alcista)
+                    return FuerzaTendenciaPrincipal.ALCISTA_FUERTE;
+                if (B2_Alcista && !B1_Alcista && B0_Alcista)
+                    return FuerzaTendenciaPrincipal.ALCISTA_MEDIUM;
+                if (!B2_Alcista && !B1_Alcista && B0_Alcista)
+                    return FuerzaTendenciaPrincipal.ALCISTA_DEBIL;
+                if (!B2_Alcista && B1_Alcista && B0_Alcista)
+                    return FuerzaTendenciaPrincipal.ALCISTA_VOLATIL;
+                
+                if (!B2_Alcista && !B1_Alcista && !B0_Alcista)
+                    return FuerzaTendenciaPrincipal.BAJISTA_FUERTE;
+                if (!B2_Alcista && B1_Alcista && !B0_Alcista)
+                    return FuerzaTendenciaPrincipal.BAJISTA_MEDIUM;
+                if (B2_Alcista && B1_Alcista && !B0_Alcista)
+                    return FuerzaTendenciaPrincipal.BAJISTA_DEBIL;
+                if (B2_Alcista && !B1_Alcista && !B0_Alcista)
+                    return FuerzaTendenciaPrincipal.BAJISTA_VOLATIL;
+                
+                return FuerzaTendenciaPrincipal.INICIO;
+            }
+        }
+        
+        // ═══════════════════════════════════════════════════════════════════
+        // DETECTOR DE REVERSIÓN v5.8 - LÓGICA SIMPLIFICADA
+        // ═══════════════════════════════════════════════════════════════════
+        
+        public class DetectorReversionSecundaria
+        {
+            private BrickManager gestor;
+            private int ultimoBloqueConfirmacionProcesado = -1;
+            
+            public DetectorReversionSecundaria(BrickManager gestorRef)
+            {
+                gestor = gestorRef;
+            }
+            
+            /// <summary>
+            /// Detecta reversión: último cerrado opuesto al activo
+            /// </summary>
+            public TipoReversionSecundaria DeterminarReversion(out bool esNuevoBloque)
+            {
+                esNuevoBloque = false;
+                
+                var rectangulos = gestor.ObtenerRectangulosHistoricos();
+                
+                if (rectangulos.Count < 1)
+                    return TipoReversionSecundaria.SIN_REVERSION;
+                
+                var estadoActivo = gestor.ObtenerEstadoActual();
+                var ultimoCerrado = rectangulos[rectangulos.Count - 1];
+                
+                // Verificar si es un nuevo bloque
+                int numeroBloqueActual = estadoActivo.NumeroRectangulo;
+                esNuevoBloque = (numeroBloqueActual != ultimoBloqueConfirmacionProcesado);
+                
+                if (esNuevoBloque)
+                    ultimoBloqueConfirmacionProcesado = numeroBloqueActual;
+                
+                // Determinar dirección del bloque ACTIVO
+                DireccionEscape direccionActiva;
+                
+                if (estadoActivo.PrecioBase > ultimoCerrado.PrecioBase)
+                    direccionActiva = DireccionEscape.Alcista;
+                else if (estadoActivo.PrecioBase < ultimoCerrado.PrecioBase)
+                    direccionActiva = DireccionEscape.Bajista;
+                else
+                    direccionActiva = ultimoCerrado.Direccion;
+                
+                // Verificar si hay reversión
+                bool huboReversion = (direccionActiva != ultimoCerrado.Direccion);
+                
+                if (!huboReversion)
+                    return TipoReversionSecundaria.SIN_REVERSION;
+                
+                return (direccionActiva == DireccionEscape.Alcista) ?
+                    TipoReversionSecundaria.REVERSION_ALCISTA_CONFIRMADA :
+                    TipoReversionSecundaria.REVERSION_BAJISTA_CONFIRMADA;
+            }
+            
+            public void ResetearPorCambioPrincipal()
+            {
+                ultimoBloqueConfirmacionProcesado = -1;
+            }
+        }
+        
+        #endregion
+        
+        #region Sistema Markov
+        
+        [Serializable]
+        public class EstadoMarkovCompleto
+        {
+            public FuerzaTendenciaPrincipal Fuerza { get; set; }
+            public TipoReversionSecundaria Reversion { get; set; }
+            
+            public string GenerarHash()
+            {
+                return $"{Fuerza}_{Reversion}";
+            }
+        }
+        
+        public class GestorMarkov
+        {
+            private Strategy estrategia;
+            private Dictionary<string, Dictionary<string, int>> contadores;
+            private Dictionary<string, Dictionary<string, double>> probabilidades;
+            private Queue<string> historialEstados;
+            private int ventanaMaxima;
+            private double umbralConfianza;
+            private bool modeloCargado;
+            
+            public GestorMarkov(Strategy estrategiaRef, int ventana, double umbral)
+            {
+                estrategia = estrategiaRef;
+                ventanaMaxima = ventana;
+                umbralConfianza = umbral;
+                contadores = new Dictionary<string, Dictionary<string, int>>();
+                probabilidades = new Dictionary<string, Dictionary<string, double>>();
+                historialEstados = new Queue<string>();
+                modeloCargado = false;
+            }
+            
+            public void PreentrenarConHistorico(
+                BrickManager principal,
+                BrickManager secundario,
+                DetectorFuerzaTendencia detectorFuerza,
+                DetectorReversionSecundaria detectorReversion,
+                int barrasHistoricas)
+            {
+                try
+                {
+                    estrategia.Print("═══════════════════════════════════════");
+                    estrategia.Print("🚀 INICIANDO PRE-ENTRENAMIENTO MARKOV");
+                    estrategia.Print("═══════════════════════════════════════");
+                    estrategia.Print($"Barras a procesar: {barrasHistoricas:N0}");
+                    
+                    int barraInicio = Math.Max(0, estrategia.CurrentBar - barrasHistoricas);
+                    int procesadas = 0;
+                    string estadoAnterior = null;
+                    
+                    for (int i = barraInicio; i < estrategia.CurrentBar; i++)
+                    {
+                        var rectangulosPrincipales = principal.ObtenerRectangulosHistoricos();
+                        
+                        if (rectangulosPrincipales.Count < 3)
+                            continue;
+                        
+                        FuerzaTendenciaPrincipal fuerza = detectorFuerza.DeterminarFuerza();
+                        
+                        if (fuerza == FuerzaTendenciaPrincipal.INICIO ||
+                            fuerza == FuerzaTendenciaPrincipal.LATERAL_VOLATIL)
+                            continue;
+                        
+                        var estado = new EstadoMarkovCompleto
+                        {
+                            Fuerza = fuerza,
+                            Reversion = TipoReversionSecundaria.SIN_REVERSION
+                        };
+                        
+                        string hashActual = estado.GenerarHash();
+                        
+                        if (estadoAnterior != null)
+                        {
+                            if (!contadores.ContainsKey(estadoAnterior))
+                                contadores[estadoAnterior] = new Dictionary<string, int>();
+                            
+                            if (!contadores[estadoAnterior].ContainsKey(hashActual))
+                                contadores[estadoAnterior][hashActual] = 0;
+                            
+                            contadores[estadoAnterior][hashActual]++;
+                        }
+                        
+                        estadoAnterior = hashActual;
+                        procesadas++;
+                        
+                        if (procesadas % 500 == 0)
+                        {
+                            double progreso = (procesadas / (double)barrasHistoricas) * 100;
+                            estrategia.Print($"   Progreso: {progreso:F1}% ({procesadas:N0})");
+                        }
+                    }
+                    
+                    RecalcularProbabilidades();
+                    
+                    estrategia.Print("═══════════════════════════════════════");
+                    estrategia.Print("✅ PRE-ENTRENAMIENTO COMPLETADO");
+                    estrategia.Print("═══════════════════════════════════════");
+                    estrategia.Print($"Barras procesadas: {procesadas:N0}");
+                    estrategia.Print($"Estados únicos: {contadores.Count:N0}");
+                    estrategia.Print($"Transiciones: {contadores.Values.Sum(d => d.Values.Sum()):N0}");
+                    estrategia.Print("═══════════════════════════════════════");
+                    
+                    modeloCargado = true;
+                }
+                catch (Exception ex)
+                {
+                    estrategia.Print($"❌ Error en pre-entrenamiento: {ex.Message}");
+                }
+            }
+            
+            public void ActualizarIncremental(string hashEstado)
+            {
+                historialEstados.Enqueue(hashEstado);
+                
+                if (historialEstados.Count > 1)
+                {
+                    var estados = historialEstados.ToArray();
+                    string origen = estados[estados.Length - 2];
+                    string destino = estados[estados.Length - 1];
+                    
+                    if (!contadores.ContainsKey(origen))
+                        contadores[origen] = new Dictionary<string, int>();
+                    
+                    if (!contadores[origen].ContainsKey(destino))
+                        contadores[origen][destino] = 0;
+                    
+                    contadores[origen][destino]++;
+                }
+                
+                while (historialEstados.Count > ventanaMaxima)
+                    historialEstados.Dequeue();
+            }
+            
+            public double ObtenerProbabilidad(string hashOrigen, string hashDestino)
+            {
+                if (probabilidades.ContainsKey(hashOrigen) &&
+                    probabilidades[hashOrigen].ContainsKey(hashDestino))
+                {
+                    return probabilidades[hashOrigen][hashDestino];
+                }
+                
+                return 0.35;
+            }
+            
+            public int ObtenerMuestras(string hashOrigen)
+            {
+                if (contadores.ContainsKey(hashOrigen))
+                    return contadores[hashOrigen].Values.Sum();
+                return 0;
+            }
+            
+            public bool EstaModeloCargado()
+            {
+                return modeloCargado && contadores.Count > 0;
+            }
+            
+            private void RecalcularProbabilidades()
+            {
+                probabilidades.Clear();
+                
+                foreach (var origen in contadores.Keys)
+                {
+                    probabilidades[origen] = new Dictionary<string, double>();
+                    int total = contadores[origen].Values.Sum();
+                    
+                    if (total > 0)
+                    {
+                        double alpha = 1.0;
+                        int numDestinos = contadores[origen].Count;
+                        
+                        foreach (var destino in contadores[origen].Keys)
+                        {
+                            int contador = contadores[origen][destino];
+                            double prob = (contador + alpha) / (total + alpha * numDestinos);
+                            probabilidades[origen][destino] = prob;
+                        }
+                    }
+                }
+            }
+        }
+        
+        #endregion
+        
+        #region Tracker de Resultados
+        
+        public class RegistroOperacion
+        {
+            public int Numero { get; set; }
+            public DateTime Entrada { get; set; }
+            public DateTime? Salida { get; set; }
+            public FuerzaTendenciaPrincipal Fuerza { get; set; }
+            public TipoReversionSecundaria Reversion { get; set; }
+            public MarketPosition Direccion { get; set; }
+            public double PrecioEntrada { get; set; }
+            public double? PrecioSalida { get; set; }
+            public int? ResultadoTicks { get; set; }
+            public bool Alcanzo40Ticks { get; set; }
+            public int MaxFavorableTicks { get; set; }
+            public double ProbabilidadMarkov { get; set; }
+        }
+        
+        public class TrackerResultados
+        {
+            private Strategy estrategia;
+            private List<RegistroOperacion> operaciones;
+            private RegistroOperacion actual;
+            private int contador;
+            private int maxFavorable;
+            
+            public TrackerResultados(Strategy estrategiaRef)
+            {
+                estrategia = estrategiaRef;
+                operaciones = new List<RegistroOperacion>();
+                contador = 0;
+            }
+            
+            public void RegistrarEntrada(MarketPosition dir, double precio,
+                FuerzaTendenciaPrincipal fuerza, TipoReversionSecundaria rev, double prob)
+            {
+                contador++;
+                actual = new RegistroOperacion
+                {
+                    Numero = contador,
+                    Entrada = estrategia.Time[0],
+                    Fuerza = fuerza,
+                    Reversion = rev,
+                    Direccion = dir,
+                    PrecioEntrada = precio,
+                    ProbabilidadMarkov = prob
+                };
+                maxFavorable = 0;
+            }
+            
+            public void ActualizarExcursion(double precio, double tickSize)
+            {
+                if (actual == null)
+                    return;
+                
+                double excursion = (actual.Direccion == MarketPosition.Long) ?
+                    precio - actual.PrecioEntrada :
+                    actual.PrecioEntrada - precio;
+                
+                int ticks = (int)Math.Round(excursion / tickSize);
+                
+                if (ticks > maxFavorable)
+                {
+                    maxFavorable = ticks;
+                    actual.MaxFavorableTicks = maxFavorable;
+                    
+                    if (ticks >= 40 && !actual.Alcanzo40Ticks)
+                    {
+                        actual.Alcanzo40Ticks = true;
+                        estrategia.Print($"🎯 Op#{actual.Numero} alcanzó 40 ticks!");
+                    }
+                }
+            }
+            
+            public void RegistrarSalida(double precio, double tickSize)
+            {
+                if (actual == null)
+                    return;
+                
+                actual.Salida = estrategia.Time[0];
+                actual.PrecioSalida = precio;
+                
+                double resultado = (actual.Direccion == MarketPosition.Long) ?
+                    precio - actual.PrecioEntrada :
+                    actual.PrecioEntrada - precio;
+                
+                actual.ResultadoTicks = (int)Math.Round(resultado / tickSize);
+                operaciones.Add(actual);
+                
+                estrategia.Print($"📊 Op#{actual.Numero}: {actual.ResultadoTicks} ticks | " +
+                    $"40+: {actual.Alcanzo40Ticks} | Prob: {actual.ProbabilidadMarkov:P0}");
+                
+                actual = null;
+            }
+            
+            public string GenerarReporte()
+            {
+                if (operaciones.Count == 0)
+                    return "Sin operaciones";
+                
+                var grupos = operaciones
+                    .GroupBy(o => $"{o.Fuerza}_{o.Reversion}")
+                    .Select(g => new
+                    {
+                        Estado = g.Key,
+                        Total = g.Count(),
+                        Alcanzo40 = g.Count(o => o.Alcanzo40Ticks),
+                        Porcentaje = g.Count(o => o.Alcanzo40Ticks) / (double)g.Count(),
+                        ProbPromedio = g.Average(o => o.ProbabilidadMarkov)
+                    })
+                    .OrderByDescending(x => x.Porcentaje);
+                
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("═══════════════════════════════════════");
+                sb.AppendLine("📊 REPORTE MARKOV - OBJETIVO 40 TICKS");
+                sb.AppendLine("═══════════════════════════════════════");
+                sb.AppendLine($"Total: {operaciones.Count}");
+                sb.AppendLine($"40+ ticks: {operaciones.Count(o => o.Alcanzo40Ticks)} " +
+                    $"({operaciones.Count(o => o.Alcanzo40Ticks) / (double)operaciones.Count:P0})");
+                sb.AppendLine("");
+                sb.AppendLine("TOP ESTADOS:");
+                
+                foreach (var g in grupos.Take(5))
+                {
+                    sb.AppendLine($"{g.Estado}:");
+                    sb.AppendLine($"  40+: {g.Porcentaje:P0} ({g.Alcanzo40}/{g.Total})");
+                    sb.AppendLine($"  Prob: {g.ProbPromedio:P0}");
+                }
+                
+                sb.AppendLine("═══════════════════════════════════════");
+                return sb.ToString();
+            }
+            
+            public bool HayOperacionActiva() => actual != null;
+        }
+        
+        #endregion
+        
+        #region Variables Privadas
+        
+        private BrickManager gestorPrincipal;
+        private BrickManager gestorSecundario;
+        private BrickManager gestorConfirmacion;
+        
+        private DetectorFuerzaTendencia detectorFuerza;
+        private DetectorReversionSecundaria detectorReversion;
+        private DetectorReversionSecundaria detectorConfirmacion;
+        
+        private GestorMarkov gestorMarkov;
+        private TrackerResultados tracker;
+        
+        private EstadoSenal posicionActual = EstadoSenal.NINGUNA;
+        private double precioEntrada = 0;
+        private bool preentrenamientoCompletado = false;
+        
+        private DireccionEscape? direccionPrincipalAnterior = null;
+        
+        #endregion
+        
+        #region Parámetros Configurables
+        
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Contratos", Order = 1, GroupName = "1. General")]
+        public int NumeroContratos { get; set; }
+        
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Stop Loss (ticks)", Order = 2, GroupName = "1. General")]
+        public int StopLossTicks { get; set; }
+        
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Take Profit (ticks)", Order = 3, GroupName = "1. General")]
+        public int TakeProfitTicks { get; set; }
+        
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Principal nTicks", Order = 1, GroupName = "2. Indicadores")]
+        public int Principal_nTicks { get; set; }
+        
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Principal Escape", Order = 2, GroupName = "2. Indicadores")]
+        public int Principal_Escape { get; set; }
+        
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Secundario nTicks", Order = 3, GroupName = "2. Indicadores")]
+        public int Secundario_nTicks { get; set; }
+        
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Secundario Escape", Order = 4, GroupName = "2. Indicadores")]
+        public int Secundario_Escape { get; set; }
+        
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Confirmación nTicks", Order = 5, GroupName = "2. Indicadores")]
+        public int Confirmacion_nTicks { get; set; }
+        
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Confirmación Escape", Order = 6, GroupName = "2. Indicadores")]
+        public int Confirmacion_Escape { get; set; }
+        
+        [NinjaScriptProperty]
+        [Display(Name = "Habilitar Markov", Order = 1, GroupName = "3. Markov")]
+        public bool HabilitarMarkov { get; set; }
+        
+        [NinjaScriptProperty]
+        [Range(780, 15600)]
+        [Display(Name = "Barras Pre-Entrenamiento", Order = 2, GroupName = "3. Markov")]
+        public int BarrasPreentrenamiento { get; set; }
+        
+        [NinjaScriptProperty]
+        [Range(0.10, 0.90)]
+        [Display(Name = "Umbral Probabilidad", Order = 3, GroupName = "3. Markov")]
+        public double UmbralProbabilidad { get; set; }
+        
+        [NinjaScriptProperty]
+        [Display(Name = "Habilitar Logging", Order = 1, GroupName = "4. Debug")]
+        public bool HabilitarLogging { get; set; }
+        
+        [NinjaScriptProperty]
+        [Display(Name = "Logging Detallado", Order = 2, GroupName = "4. Debug")]
+        public bool LoggingDetallado { get; set; }
+        
+        #endregion
+        
+        #region OnStateChange
+        
+        protected override void OnStateChange()
+        {
+            if (State == State.SetDefaults)
+            {
+                Description = "MultiBricks 3 Indicadores - v5.8 (Lógica Definitiva)";
+                Name = "MultiBricksStrategyMarkov";
+                Calculate = Calculate.OnBarClose;
+                EntriesPerDirection = 1;
+                IsOverlay = true;
+                
+                NumeroContratos = 1;
+                StopLossTicks = 80;
+                TakeProfitTicks = 160;
+                
+                Principal_nTicks = 300;
+                Principal_Escape = 180;
+                Secundario_nTicks = 90;
+                Secundario_Escape = 54;
+                Confirmacion_nTicks = 30;
+                Confirmacion_Escape = 18;
+                
+                HabilitarMarkov = false;
+                BarrasPreentrenamiento = 3900;
+                UmbralProbabilidad = 0.35;
+                
+                HabilitarLogging = true;
+                LoggingDetallado = true;
+            }
+            else if (State == State.DataLoaded)
+            {
+                gestorPrincipal = new BrickManager(
+                    Principal_nTicks, Principal_Escape, TickSize, "Principal_",
+                    this, Brushes.Green, Brushes.Red, 20, true
+                );
+                
+                gestorSecundario = new BrickManager(
+                    Secundario_nTicks, Secundario_Escape, TickSize, "Secundario_",
+                    this, Brushes.Blue, Brushes.Orange, 15, true
+                );
+                
+                gestorConfirmacion = new BrickManager(
+                    Confirmacion_nTicks, Confirmacion_Escape, TickSize, "Confirmacion_",
+                    this, Brushes.Purple, Brushes.Gold, 10, true
+                );
+                
+                detectorFuerza = new DetectorFuerzaTendencia(gestorPrincipal);
+                detectorReversion = new DetectorReversionSecundaria(gestorSecundario);
+                detectorConfirmacion = new DetectorReversionSecundaria(gestorConfirmacion);
+                
+                if (HabilitarMarkov)
+                {
+                    gestorMarkov = new GestorMarkov(this, BarrasPreentrenamiento, UmbralProbabilidad);
+                    tracker = new TrackerResultados(this);
+                }
+                
+                Print("✅ Estrategia v5.8 - Lógica Definitiva");
+                Print($"   Principal: {Principal_nTicks}/{Principal_Escape}");
+                Print($"   Secundario: {Secundario_nTicks}/{Secundario_Escape}");
+                Print($"   Confirmación: {Confirmacion_nTicks}/{Confirmacion_Escape}");
+            }
+            else if (State == State.Terminated)
+            {
+                if (gestorPrincipal != null)
+                    gestorPrincipal.LimpiarTodo();
+                if (gestorSecundario != null)
+                    gestorSecundario.LimpiarTodo();
+                if (gestorConfirmacion != null)
+                    gestorConfirmacion.LimpiarTodo();
+                
+                if (HabilitarMarkov && tracker != null)
+                    Print(tracker.GenerarReporte());
+            }
+        }
+        
+        #endregion
+        
+        #region OnBarUpdate
+        
+        protected override void OnBarUpdate()
+        {
+            try
+            {
+                if (CurrentBar < 2)
+                    return;
+                
+                if (!gestorPrincipal.EstaInicializado() && Close[0] > 0)
+                    gestorPrincipal.Inicializar(Close[0], Time[0]);
+                
+                if (!gestorSecundario.EstaInicializado() && Close[0] > 0)
+                    gestorSecundario.Inicializar(Close[0], Time[0]);
+                
+                if (!gestorConfirmacion.EstaInicializado() && Close[0] > 0)
+                    gestorConfirmacion.Inicializar(Close[0], Time[0]);
+                
+                if (gestorPrincipal.EstaInicializado())
+                    gestorPrincipal.ActualizarEnBarra(High[0], Low[0], Close[0], Time[0]);
+                
+                if (gestorSecundario.EstaInicializado())
+                    gestorSecundario.ActualizarEnBarra(High[0], Low[0], Close[0], Time[0]);
+                
+                if (gestorConfirmacion.EstaInicializado())
+                    gestorConfirmacion.ActualizarEnBarra(High[0], Low[0], Close[0], Time[0]);
+                
+                if (HabilitarMarkov && !preentrenamientoCompletado &&
+                    CurrentBar >= BarrasPreentrenamiento + 10)
+                {
+                    gestorMarkov.PreentrenarConHistorico(
+                        gestorPrincipal,
+                        gestorSecundario,
+                        detectorFuerza,
+                        detectorReversion,
+                        BarrasPreentrenamiento
+                    );
+                    
+                    preentrenamientoCompletado = true;
+                }
+                
+                if (Position.MarketPosition != MarketPosition.Flat &&
+                    HabilitarMarkov && tracker != null && tracker.HayOperacionActiva())
+                {
+                    tracker.ActualizarExcursion(Close[0], TickSize);
+                }
+                
+                if (LoggingDetallado && HabilitarLogging)
+                {
+                    Print($"───── BARRA {CurrentBar} @ {Time[0]:HH:mm:ss} ─────");
+                }
+                
+                if (Position.MarketPosition != MarketPosition.Flat)
+                {
+                    if (LoggingDetallado && HabilitarLogging)
+                        Print("   ⏸️ Posición abierta - Esperando cierre");
+                    return;
+                }
+                
+                if (!gestorPrincipal.EstaActivo() || 
+                    !gestorSecundario.EstaActivo() || 
+                    !gestorConfirmacion.EstaActivo())
+                {
+                    if (LoggingDetallado && HabilitarLogging)
+                        Print("   ⏸️ Gestores no activos");
+                    return;
+                }
+                
+                // ═══════════════════════════════════════════════════════════════
+                // 1. VALIDAR PRINCIPAL - DEBE SER ACTIVO Y TENER DIRECCIÓN
+                // ═══════════════════════════════════════════════════════════════
+                
+                var rectsPrincipales = gestorPrincipal.ObtenerRectangulosHistoricos();
+                if (rectsPrincipales.Count < 1)
+                {
+                    if (LoggingDetallado && HabilitarLogging)
+                        Print("   ⏸️ Sin bloques principales");
+                    return;
+                }
+                
+                var estadoPrincipal = gestorPrincipal.ObtenerEstadoActual();
+                var ultimoCerradoPrincipal = rectsPrincipales[rectsPrincipales.Count - 1];
+                
+                // Determinar dirección del bloque ACTIVO principal
+                DireccionEscape direccionPrincipal;
+                if (estadoPrincipal.PrecioBase > ultimoCerradoPrincipal.PrecioBase)
+                    direccionPrincipal = DireccionEscape.Alcista;
+                else if (estadoPrincipal.PrecioBase < ultimoCerradoPrincipal.PrecioBase)
+                    direccionPrincipal = DireccionEscape.Bajista;
+                else
+                    direccionPrincipal = ultimoCerradoPrincipal.Direccion;
+                
+                // Detectar cambio de dirección principal
+                if (direccionPrincipalAnterior.HasValue && 
+                    direccionPrincipal != direccionPrincipalAnterior.Value)
+                {
+                    if (HabilitarLogging)
+                    {
+                        Print("");
+                        Print("🔄 CAMBIO DIRECCIÓN PRINCIPAL");
+                        Print($"   {direccionPrincipalAnterior.Value} → {direccionPrincipal}");
+                        Print("   Reseteando detectores...");
+                        Print("");
+                    }
+                    
+                    detectorReversion.ResetearPorCambioPrincipal();
+                    detectorConfirmacion.ResetearPorCambioPrincipal();
+                }
+                
+                direccionPrincipalAnterior = direccionPrincipal;
+                
+                FuerzaTendenciaPrincipal fuerza = detectorFuerza.DeterminarFuerza();
+                
+                if (LoggingDetallado && HabilitarLogging)
+                {
+                    Print($"   🟢 Principal ACTIVO: {direccionPrincipal} | {fuerza}");
+                }
+                
+                if (fuerza == FuerzaTendenciaPrincipal.INICIO ||
+                    fuerza == FuerzaTendenciaPrincipal.LATERAL_VOLATIL)
+                {
+                    if (LoggingDetallado && HabilitarLogging)
+                        Print($"   ❌ Fuerza no válida: {fuerza}");
+                    return;
+                }
+                
+                // ═══════════════════════════════════════════════════════════════
+                // 2. VALIDAR SECUNDARIO - DEBE TENER REVERSIÓN
+                // ═══════════════════════════════════════════════════════════════
+                
+                bool esNuevoBloqueSecundario;
+                TipoReversionSecundaria reversionSecundaria = 
+                    detectorReversion.DeterminarReversion(out esNuevoBloqueSecundario);
+                
+                if (LoggingDetallado && HabilitarLogging)
+                {
+                    if (reversionSecundaria == TipoReversionSecundaria.SIN_REVERSION)
+                    {
+                        Print($"   🔵 Secundario: Sin reversión");
+                    }
+                    else
+                    {
+                        Print($"   🔵 Secundario: {reversionSecundaria}");
+                    }
+                }
+                
+                if (reversionSecundaria != TipoReversionSecundaria.REVERSION_ALCISTA_CONFIRMADA &&
+                    reversionSecundaria != TipoReversionSecundaria.REVERSION_BAJISTA_CONFIRMADA)
+                {
+                    if (LoggingDetallado && HabilitarLogging)
+                        Print("   ❌ Sin reversión secundaria válida");
+                    return;
+                }
+                
+                // ═══════════════════════════════════════════════════════════════
+                // 3. VALIDAR CONFIRMACIÓN - DEBE TENER REVERSIÓN Y SER NUEVO BLOQUE
+                // ═══════════════════════════════════════════════════════════════
+                
+                bool esNuevoBloqueConfirmacion;
+                TipoReversionSecundaria reversionConfirmacion = 
+                    detectorConfirmacion.DeterminarReversion(out esNuevoBloqueConfirmacion);
+                
+                if (LoggingDetallado && HabilitarLogging)
+                {
+                    if (reversionConfirmacion == TipoReversionSecundaria.SIN_REVERSION)
+                    {
+                        Print($"   🟣 Confirmación: Sin reversión");
+                    }
+                    else
+                    {
+                        string bloqueInfo = esNuevoBloqueConfirmacion ? "NUEVO" : "mismo";
+                        Print($"   🟣 Confirmación: {reversionConfirmacion} ({bloqueInfo})");
+                    }
+                }
+                
+                if (reversionConfirmacion != TipoReversionSecundaria.REVERSION_ALCISTA_CONFIRMADA &&
+                    reversionConfirmacion != TipoReversionSecundaria.REVERSION_BAJISTA_CONFIRMADA)
+                {
+                    if (LoggingDetallado && HabilitarLogging)
+                        Print("   ❌ Sin reversión de confirmación válida");
+                    return;
+                }
+                
+                // Debe ser un NUEVO bloque para entrar
+                if (!esNuevoBloqueConfirmacion)
+                {
+                    if (LoggingDetallado && HabilitarLogging)
+                        Print("   ⏸️ Confirmación no es nuevo bloque");
+                    return;
+                }
+                
+                // ═══════════════════════════════════════════════════════════════
+                // 4. VALIDAR COHERENCIA - TODAS LAS DIRECCIONES DEBEN COINCIDIR
+                // ═══════════════════════════════════════════════════════════════
+                
+                bool senalLongValida = false;
+                bool senalShortValida = false;
+                
+                if (direccionPrincipal == DireccionEscape.Alcista &&
+                    reversionSecundaria == TipoReversionSecundaria.REVERSION_ALCISTA_CONFIRMADA &&
+                    reversionConfirmacion == TipoReversionSecundaria.REVERSION_ALCISTA_CONFIRMADA)
+                {
+                    senalLongValida = true;
+                }
+                
+                if (direccionPrincipal == DireccionEscape.Bajista &&
+                    reversionSecundaria == TipoReversionSecundaria.REVERSION_BAJISTA_CONFIRMADA &&
+                    reversionConfirmacion == TipoReversionSecundaria.REVERSION_BAJISTA_CONFIRMADA)
+                {
+                    senalShortValida = true;
+                }
+                
+                if (!senalLongValida && !senalShortValida)
+                {
+                    if (LoggingDetallado && HabilitarLogging)
+                    {
+                        Print("   ❌ SEÑALES NO COHERENTES:");
+                        Print($"      Principal: {direccionPrincipal}");
+                        Print($"      Secundario: {reversionSecundaria}");
+                        Print($"      Confirmación: {reversionConfirmacion}");
+                    }
+                    else if (HabilitarLogging)
+                    {
+                        Print("❌ No coherentes");
+                    }
+                    return;
+                }
+                
+                // ═══════════════════════════════════════════════════════════════
+                // 5. VALIDAR MARKOV (OPCIONAL)
+                // ═══════════════════════════════════════════════════════════════
+                
+                double probabilidad = 0.50;
+                
+                if (HabilitarMarkov && gestorMarkov.EstaModeloCargado())
+                {
+                    var estado = new EstadoMarkovCompleto
+                    {
+                        Fuerza = fuerza,
+                        Reversion = reversionSecundaria
+                    };
+                    
+                    string hashActual = estado.GenerarHash();
+                    var estadoDestino = new EstadoMarkovCompleto
+                    {
+                        Fuerza = fuerza,
+                        Reversion = TipoReversionSecundaria.SIN_REVERSION
+                    };
+                    
+                    string hashDestino = estadoDestino.GenerarHash();
+                    probabilidad = gestorMarkov.ObtenerProbabilidad(hashActual, hashDestino);
+                    
+                    if (LoggingDetallado && HabilitarLogging)
+                    {
+                        Print($"   📈 Markov: {probabilidad:P0} (Umbral: {UmbralProbabilidad:P0})");
+                    }
+                    
+                    if (probabilidad < UmbralProbabilidad)
+                    {
+                        if (LoggingDetallado && HabilitarLogging)
+                            Print($"   ❌ FILTRADA POR MARKOV: {probabilidad:P0} < {UmbralProbabilidad:P0}");
+                        else if (HabilitarLogging)
+                            Print($"⛔ Markov: {probabilidad:P0}");
+                        return;
+                    }
+                    
+                    gestorMarkov.ActualizarIncremental(hashActual);
+                }
+                
+                // ═══════════════════════════════════════════════════════════════
+                // 6. EJECUTAR ENTRADA
+                // ═══════════════════════════════════════════════════════════════
+                
+                if (LoggingDetallado && HabilitarLogging)
+                {
+                    Print("   ✅ TODAS LAS VALIDACIONES PASADAS");
+                }
+                
+                if (HabilitarLogging && !LoggingDetallado)
+                {
+                    Print("");
+                    Print("═══════════════════════════════════════");
+                    Print("📊 SEÑAL VÁLIDA:");
+                    Print($"   Principal ACTIVO: {direccionPrincipal} | {fuerza}");
+                    Print($"   Secundario: {reversionSecundaria}");
+                    Print($"   Confirmación: {reversionConfirmacion} (NUEVO)");
+                    Print($"   Prob: {probabilidad:P0}");
+                    Print("═══════════════════════════════════════");
+                }
+                
+                if (senalLongValida)
+                {
+                    if (HabilitarLogging)
+                        Print($"🟢 LONG | {probabilidad:P0}");
+                    
+                    EnterLong(NumeroContratos, "LONG");
+                    precioEntrada = Close[0];
+                    posicionActual = EstadoSenal.ALCISTA;
+                    
+                    if (HabilitarMarkov && tracker != null)
+                        tracker.RegistrarEntrada(MarketPosition.Long, Close[0], fuerza, reversionSecundaria, probabilidad);
+                }
+                
+                if (senalShortValida)
+                {
+                    if (HabilitarLogging)
+                        Print($"🔴 SHORT | {probabilidad:P0}");
+                    
+                    EnterShort(NumeroContratos, "SHORT");
+                    precioEntrada = Close[0];
+                    posicionActual = EstadoSenal.BAJISTA;
+                    
+                    if (HabilitarMarkov && tracker != null)
+                        tracker.RegistrarEntrada(MarketPosition.Short, Close[0], fuerza, reversionSecundaria, probabilidad);
+                }
+            }
+            catch (Exception ex)
+            {
+                Print($"❌ ERROR: {ex.Message}");
+            }
+        }
+        
+        #endregion
+        
+        #region OnExecutionUpdate
+        
+        protected override void OnExecutionUpdate(Execution execution, string executionId,
+            double price, int quantity, MarketPosition marketPosition, string orderId, DateTime time)
+        {
+            if (execution.Order == null)
+                return;
+            
+            if ((execution.Order.Name == "LONG" || execution.Order.Name == "SHORT") &&
+                execution.Order.OrderState == OrderState.Filled)
+            {
+                try
+                {
+                    precioEntrada = execution.Price;
+                    
+                    if (HabilitarLogging)
+                        Print($"✅ {execution.Order.Name} @ {precioEntrada:F2}");
+                    
+                    if (execution.Order.Name == "LONG")
+                    {
+                        SetStopLoss(execution.Order.Name, CalculationMode.Ticks, StopLossTicks, false);
+                        SetProfitTarget(execution.Order.Name, CalculationMode.Ticks, TakeProfitTicks);
+                    }
+                    else if (execution.Order.Name == "SHORT")
+                    {
+                        SetStopLoss(execution.Order.Name, CalculationMode.Ticks, StopLossTicks, false);
+                        SetProfitTarget(execution.Order.Name, CalculationMode.Ticks, TakeProfitTicks);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Print($"❌ ERROR: {ex.Message}");
+                }
+            }
+            
+            if (execution.Order.OrderState == OrderState.Filled &&
+                (execution.Order.Name.Contains("Stop loss") ||
+                 execution.Order.Name.Contains("Profit target")))
+            {
+                if (HabilitarMarkov && tracker != null && tracker.HayOperacionActiva())
+                    tracker.RegistrarSalida(execution.Price, TickSize);
+                
+                posicionActual = EstadoSenal.NINGUNA;
+                precioEntrada = 0;
+                
+                if (HabilitarLogging)
+                {
+                    string tipo = execution.Order.Name.Contains("Stop") ? "STOP" : "TARGET";
+                    Print($"🏁 {tipo} @ {execution.Price:F2}");
+                }
+            }
+        }
+        
+        #endregion
+    }
+}
